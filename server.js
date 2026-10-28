@@ -18,6 +18,7 @@ const whatsappQueueRoutes = require("./routes/whatsappQueue");
 
 const { seedAdmin } = require("./utils/seedAdmin");
 const { seedNews } = require("./utils/seedNews");
+const { pruneOldRecords } = require("./utils/autoCleanup");
 const { apiLimiter } = require("./middleware/rateLimit");
 const { notFound, errorHandler } = require("./middleware/validate");
 
@@ -182,6 +183,8 @@ async function connectDB() {
 
     await seedAdmin().catch((e) => console.error("[seedAdmin]", e.message));
     await seedNews().catch((e) => console.error("[seedNews]", e.message));
+    await pruneOldRecords().catch((e) => console.error("[autoCleanup]", e.message));
+    setInterval(() => pruneOldRecords().catch(() => {}), 12 * 60 * 60 * 1000);
   } catch (err) {
     console.error("[db] MongoDB connection error:", err.message);
     console.log("[db] Retrying connection in 5 seconds...");
