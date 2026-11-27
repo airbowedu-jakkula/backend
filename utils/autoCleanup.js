@@ -36,3 +36,4 @@ async function pruneOldRecords() {
 }
 
 module.exports = { pruneOldRecords };
+

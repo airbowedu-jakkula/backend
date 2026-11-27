@@ -104,8 +104,23 @@ app.use(express.json({ limit: "12mb" }));
 app.use(morgan(env.isProd ? "combined" : "dev"));
 
 // --------------------------------------------------
-// HEALTH CHECK
+// HEALTH CHECK & ROOT STATUS
 // --------------------------------------------------
+
+app.get("/", (req, res) => {
+  const states = [
+    "disconnected",
+    "connected",
+    "connecting",
+    "disconnecting",
+  ];
+  res.json({
+    ok: true,
+    status: "online",
+    service: "USA Visa Slot Alerts Backend API",
+    db: states[mongoose.connection.readyState] || "unknown",
+  });
+});
 
 app.get("/api/health", (req, res) => {
   const states = [
