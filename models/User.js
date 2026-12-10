@@ -6,6 +6,12 @@ const userSchema = new mongoose.Schema(
   {
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     passwordHash: { type: String, required: true },
+    passwordReset: {
+      digest: { type: String, select: false },
+      expiresAt: { type: Date, select: false },
+      attemptsLeft: { type: Number, select: false },
+    },
+    adminResetSeedHash: { type: String, select: false },
     name: { type: String, default: "" },
     role: { type: String, enum: ["admin", "partner", "user"], default: "partner" },
     // Partner & user accounts start "pending" and must be verified & approved by Admin

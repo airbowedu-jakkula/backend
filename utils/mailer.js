@@ -182,7 +182,20 @@ async function sendScheduleCallAdminAlert(data) {
   }
 }
 
+async function sendPasswordResetCode(email, code) {
+  const mailClient = getTransporter();
+  if (!mailClient) throw new Error("Password reset email is unavailable.");
+  await mailClient.sendMail({
+    from: SMTP_FROM,
+    to: email,
+    subject: "Visa Slot Monitor password reset",
+    text: `Your verification code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
+  });
+}
+
 module.exports = {
   sendScheduleCallAdminAlert,
+  sendPasswordResetCode,
+  isPasswordResetEmailConfigured: () => Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS),
 };
 

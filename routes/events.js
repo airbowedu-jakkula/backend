@@ -10,7 +10,7 @@ const Update = require("../models/Update");
 const { normalizeCategory, CATEGORY_GROUPS } = require("../utils/categories");
 const { sendTelegramPhoto, sendTelegramMessage } = require("../utils/telegram");
 const { analyzeScreenshotWithVision } = require("../utils/visionAnalyzer");
-const { requireAdmin, requireAdminOrExtensionKey } = require("../middleware/auth");
+const { requireAdmin, requireAdminOrExtensionKey, requireApproved } = require("../middleware/auth");
 const { eventLimiter } = require("../middleware/rateLimit");
 const { str, required, intInRange } = require("../middleware/validate");
 
@@ -60,15 +60,24 @@ async function upsertStatus(category, location, group, patch) {
 // ---------------------------------------------------------------------------
 // EXTENSION: a meaningful change was detected.
 // ---------------------------------------------------------------------------
-router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
+function authorizeAlert(req, res, next) {
+  const reason = str(req.body?.reason, 40);
+  return reason === "manual-test" || reason === "test"
+    ? requireApproved(req, res, next)
+    : requireAdminOrExtensionKey(req, res, next);
+}
+
+router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
   const category = str(req.body.category, 20);
   let location = str(req.body.location, 120);
   const pageType = str(req.body.pageType, 20);
   const previousLocation = str(req.body.previousLocation, 120);
-  const capturedBy = str(req.body.capturedBy, 80) || "Partner";
-  const capturedByEmail = str(req.body.capturedByEmail, 120) || "";
-  const capturedByRole = str(req.body.capturedByRole, 20) || (req.user && req.user.role) || "partner";
   const reason = str(req.body.reason, 40) || "availability-changed";
+  if (reason === "still-available") return res.json({ ok: true, ignored: "idle-repeat" });
+  const isManualTest = reason === "manual-test" || reason === "test";
+  const capturedBy = str(isManualTest ? req.user.name : req.body.capturedBy, 80) || "Partner";
+  const capturedByEmail = str(isManualTest ? req.user.email : req.body.capturedByEmail, 120) || "";
+  const capturedByRole = isManualTest ? req.user.role : (str(req.body.capturedByRole, 20) || req.user?.role || "partner");
   // Defence in depth: strip an obvious "group members <names>" run and cap short.
   const clean = (v) =>
     str(String(v || "").replace(/group members?\b[\s\S]*?(?=(calendar|no |appointment|earliest|$))/i, ""), 200);
@@ -169,7 +178,7 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     totalDates: totalDatesCount,
     earliest: earliestLabel,
     screenshotUrl: screenshot || null,
-    screenshotNote: screenshot ? "" : screenshotNote,
+    screenshotNote: screenshotNote || "",
     detectedAt: when,
   });
 
@@ -220,7 +229,9 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     lastChangeAt: event.detectedAt,
   });
 
-  const delayMins = Number.isFinite(env.alertDelayMinutes) && env.alertDelayMinutes >= 0 ? env.alertDelayMinutes : 10;
+  const delayMins = isManualTest
+    ? 0
+    : (Number.isFinite(env.alertDelayMinutes) && env.alertDelayMinutes >= 0 ? env.alertDelayMinutes : 10);
   const delayMs = delayMins * 60 * 1000;
 
   const alertPayload = {
@@ -278,7 +289,7 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     !!effectiveSlots && String(effectiveSlots) !== "0" && String(effectiveSlots) !== "N/A";
 
   const whatsappGroup = ["B1/B2", "F1/F2", "H1B/H4"].includes(group) ? group : null;
-  if (isConfirmedOpening && whatsappGroup) {
+  if ((isConfirmedOpening || isManualTest) && whatsappGroup) {
     // 1-minute cooling period: allows real-time updates every minute while eliminating multi-employee microbursts
     const dedupeBucket = Math.floor(Date.now() / (1 * 60 * 1000));
     const dedupeKey = require("crypto").createHash("sha256").update([
@@ -296,6 +307,12 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
         } },
         { upsert: true }
       );
+      if (screenshot) {
+        await WhatsAppJob.updateOne(
+          { dedupeKey, status: "pending", screenshot: null },
+          { $set: { screenshot } }
+        );
+      }
       console.log(`[events] WhatsApp queue prepared for ${whatsappGroup} @ ${canonicalLoc}; delay ${delayMins}m`);
     } catch (queueErr) {
       // Duplicate-key races are expected if several employee computers detect the same slot.
@@ -342,8 +359,20 @@ async function publishAlert({
       slots !== "0" &&
       slots !== 0;
 
+    const isManualTest = reason === "manual-test" || reason === "test";
     let caption;
-    if (isAvailable) {
+    if (isManualTest) {
+      caption =
+        `🧪 SYSTEM TEST ALERT — ${category}\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `✅ Telegram Channel Connection Verified\n` +
+        `📍 Center:              ${locStr}\n` +
+        `🕒 Sent At:             ${timeStr}\n` +
+        `⚠️ Automated System Test Dispatch\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `🌐 Track Live: usvisaslotsupdate.com\n` +
+        `📞 For slot bookings contact: 8143852523`;
+    } else if (isAvailable) {
       const dateDisplay = earliestDate || earliestStr || currentAvailability || "Available";
       const slotsDisplay = slots && slots !== "0" && slots !== "N/A" ? `${slots} Slots Available` : "Available";
       const totalDisplay = totalDates && totalDates !== "0" ? `${totalDates} Dates Open` : "Open";

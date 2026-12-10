@@ -15,7 +15,7 @@ async function seedAdmin() {
   }
 
   const passwordHash = await bcrypt.hash(password, 10);
-  const existing = await User.findOne({ email });
+  const existing = await User.findOne({ email }).select("+adminResetSeedHash");
 
   if (!existing) {
     await User.create({ email, passwordHash, name: "Admin", role: "admin", status: "approved" });
@@ -26,7 +26,12 @@ async function seedAdmin() {
   existing.role = "admin";
   existing.status = "approved";
   const matches = await bcrypt.compare(password, existing.passwordHash);
-  if (!matches) existing.passwordHash = passwordHash;
+  const keepResetPassword = existing.adminResetSeedHash &&
+    await bcrypt.compare(password, existing.adminResetSeedHash);
+  if (!matches && !keepResetPassword) {
+    existing.passwordHash = passwordHash;
+    existing.adminResetSeedHash = undefined;
+  }
   await existing.save();
 }
 
