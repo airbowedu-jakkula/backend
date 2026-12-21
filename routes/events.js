@@ -3,7 +3,7 @@ const jwt = require("jsonwebtoken");
 const router = express.Router();
 const env = require("../config/env");
 const Event = require("../models/Event");
-const WhatsAppJob = require("../models/WhatsAppJob");
+const { queueOpening } = require("../utils/whatsappOpening");
 const User = require("../models/User");
 const MonitorStatus = require("../models/MonitorStatus");
 const Update = require("../models/Update");
@@ -197,6 +197,14 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     hasValidDateOpening &&
     !!effectiveSlotsCount && String(effectiveSlotsCount) !== "0" && String(effectiveSlotsCount) !== "N/A";
 
+  // Start both jobs before website and monitor updates. Never broadcast a manual test.
+  const queued = !isManualTest && available === true && hasValidDateOpening && Number(slotsCount) > 0
+    ? queueOpening({
+      category, group, location: canonicalLoc, pageType, earliestDate,
+      slots: slotsCount, totalDates: String(totalDatesCount || ""),
+      screenshot: screenshot || null, detectedAt: new Date(when)
+    }) : null;
+
   if (isConfirmedOpeningForWeb && group) {
     try {
       const isVAC = canonicalLoc.includes("VAC");
@@ -272,54 +280,7 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     );
   }
 
-  // Queue only verified positive openings for the three client-facing categories.
-  // Telegram remains independent and keeps its existing behavior.
-  const hasValidDate =
-    !!earliestDate &&
-    !["No Dates Available", "Checked (No Slots)", "N/A", "No appointments available", "Waiting for network dates"].includes(String(earliestDate).trim());
-
-  let effectiveSlots = slotsCount;
-  if (available === true && hasValidDate && (!effectiveSlots || effectiveSlots === "0" || effectiveSlots === "N/A")) {
-    effectiveSlots = "1";
-  }
-
-  const isConfirmedOpening =
-    available === true &&
-    hasValidDate &&
-    !!effectiveSlots && String(effectiveSlots) !== "0" && String(effectiveSlots) !== "N/A";
-
-  const whatsappGroup = ["B1/B2", "F1/F2", "H1B/H4"].includes(group) ? group : null;
-  if ((isConfirmedOpening || isManualTest) && whatsappGroup) {
-    // 1-minute cooling period: allows real-time updates every minute while eliminating multi-employee microbursts
-    const dedupeBucket = Math.floor(Date.now() / (1 * 60 * 1000));
-    const dedupeKey = require("crypto").createHash("sha256").update([
-      whatsappGroup, canonicalLoc, pageType || "", String(earliestDate), dedupeBucket
-    ].join("|")).digest("hex");
-    try {
-      await WhatsAppJob.updateOne(
-        { dedupeKey },
-        { $setOnInsert: {
-          dedupeKey, category, group: whatsappGroup, location: canonicalLoc, pageType,
-          earliestDate: String(earliestDate), slots: String(effectiveSlots),
-          totalDates: String(totalDatesCount || ""), screenshot: screenshot || null,
-          detectedAt: new Date(when), scheduledAt: new Date(Date.now() + delayMs),
-          status: "pending", attempts: 0
-        } },
-        { upsert: true }
-      );
-      if (screenshot) {
-        await WhatsAppJob.updateOne(
-          { dedupeKey, status: "pending", screenshot: null },
-          { $set: { screenshot } }
-        );
-      }
-      console.log(`[events] WhatsApp queue prepared for ${whatsappGroup} @ ${canonicalLoc}; delay ${delayMins}m`);
-    } catch (queueErr) {
-      // Duplicate-key races are expected if several employee computers detect the same slot.
-      if (queueErr.code !== 11000) console.error("[events] WhatsApp queue error:", queueErr.message);
-    }
-  }
-
+  await queued;
   res.status(201).json({ ok: true, id: event._id, delayedMinutes: delayMins });
 });
 

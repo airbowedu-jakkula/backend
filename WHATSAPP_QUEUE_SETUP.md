@@ -4,6 +4,20 @@ This document covers the end-to-end architecture and operational commands for th
 
 ---
 
+## Premium WhatsApp routing
+
+Deploy the backend changes on Render. The AWS publisher must support job.recipient
+before falling back to DESTINATIONS[job.group]. Premium jobs use an explicit
+announcement group ID and a premium-prefixed routing key. An older worker that
+only recognizes regular keys should reject those jobs. Check the AWS worker logs
+for unknown destinations after rollout.
+
+The three WHATSAPP_PREMIUM_* variables in .env.example override the verified IDs.
+Keep them distinct from every regular destination. Only positive slot counts on
+real openings create jobs. Each tier has a separate one-minute deduplication key.
+Existing pending jobs keep their schedule. ALERT_DELAY_MINUTES controls Telegram
+independently. The worker normally polls every five seconds.
+
 ## 1. System Architecture
 
 ```
@@ -15,7 +29,7 @@ This document covers the end-to-end architecture and operational commands for th
            ├────────────────────────► [Telegram Bot] (Delayed by ALERT_DELAY_MINUTES)
            │
            ▼
-[MongoDB WhatsAppJob Queue] (Scheduled at: Date.now() + ALERT_DELAY_MINUTES)
+[MongoDB WhatsAppJob Queue] (Premium immediately, regular after 10 minutes)
            ▲
            │ (GET /api/whatsapp-queue/next every 5s)
            │
@@ -49,7 +63,7 @@ WHATSAPP_GROUP_H1BH4=120363410431386086@g.us
 # Optional: set to true to run headless browser in background
 WHATSAPP_HEADLESS=false
 
-# Feed delay (default: 10 minutes)
+# Telegram feed delay (default: 10 minutes)
 ALERT_DELAY_MINUTES=10
 ```
 
@@ -67,7 +81,7 @@ npm run whatsapp
 ```
 - Connects to WhatsApp using the authenticated session (`.whatsapp-session`).
 - Polls `/api/whatsapp-queue/next` every 5 seconds.
-- Automatically sends alerts to the matching group when jobs mature (respecting the 10-minute delay).
+- Automatically sends alerts to the matching group when jobs mature (immediately for premium and after 10 minutes for regular groups).
 - Acknowledges successful delivery or retries if failed.
 
 ### B. Live Test Send to All 3 Groups
@@ -120,7 +134,7 @@ npm run whatsapp
 ```
 - Connects to WhatsApp using the authenticated session (`.whatsapp-session`).
 - Polls `/api/whatsapp-queue/next` every 5 seconds.
-- Automatically sends alerts to the matching group when jobs mature (respecting the 10-minute delay).
+- Automatically sends alerts to the matching group when jobs mature (immediately for premium and after 10 minutes for regular groups).
 - Acknowledges successful delivery or retries if failed.
 
 ### B. Live Test Send to All 3 Groups

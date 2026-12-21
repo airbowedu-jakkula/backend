@@ -5,7 +5,8 @@ const whatsappJobSchema = new mongoose.Schema(
     dedupeKey: { type: String, required: true, unique: true, index: true },
     category: { type: String, required: true },
     group: { type: String, enum: ["F1/F2", "B1/B2", "H1B/H4", "ADMIN"], required: true },
-    recipient: { type: String, default: "" }, // Direct user/admin JID e.g. "918143852523@c.us"
+    tier: { type: String, enum: ["premium", "regular"] },
+    recipient: { type: String, default: "" }, // Direct user or premium group JID
     customText: { type: String, default: "" }, // Override message body for direct admin alerts / custom jobs
     location: { type: String, default: "Unknown location" },
     pageType: { type: String, default: "" },

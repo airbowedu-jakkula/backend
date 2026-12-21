@@ -55,7 +55,7 @@ router.get("/next", requirePublisher, async (req, res) => {
         : "Slots Available";
     const totalDisplay = job.totalDates && job.totalDates !== "0" ? `${job.totalDates} Dates Open` : null;
     const timeStr = new Date(job.detectedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST";
-    const delayMins = env.alertDelayMinutes !== undefined ? env.alertDelayMinutes : 10;
+    const delayMins = job.tier === "premium" ? 0 : job.tier === "regular" ? 10 : (env.alertDelayMinutes ?? 10);
     const delayLine =
       delayMins > 0
         ? `*⏳ Feed Delay:*          ${delayMins} Minutes`
@@ -86,8 +86,10 @@ router.get("/next", requirePublisher, async (req, res) => {
     ok: true,
     job: {
       id: String(job._id),
+      tier: job.tier,
       category: job.category,
-      group: job.group,
+      // A publisher without recipient support must never fall back to a regular group.
+      group: job.tier === "premium" ? "premium:" + job.group : job.group,
       location: job.location,
       earliestDate: job.earliestDate || "",
       slots: job.slots || "",
@@ -111,7 +113,7 @@ router.get("/status", requirePublisher, async (req, res) => {
   ]);
   const nextJob = await WhatsAppJob.findOne({ status: "pending" })
     .sort({ scheduledAt: 1 })
-    .select("scheduledAt group location category earliestDate")
+    .select("scheduledAt tier group location category earliestDate")
     .lean();
   res.json({
     ok: true,
