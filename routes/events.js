@@ -3,13 +3,13 @@ const jwt = require("jsonwebtoken");
 const router = express.Router();
 const env = require("../config/env");
 const Event = require("../models/Event");
-const { queueOpening } = require("../utils/whatsappOpening");
+const { queueOpening, isFastOpening } = require("../utils/whatsappOpening");
 const User = require("../models/User");
 const MonitorStatus = require("../models/MonitorStatus");
 const Update = require("../models/Update");
 const { normalizeCategory, CATEGORY_GROUPS } = require("../utils/categories");
 const { sendTelegramPhoto, sendTelegramMessage } = require("../utils/telegram");
-const { analyzeScreenshotWithVision } = require("../utils/visionAnalyzer");
+const vision = require("../utils/visionAnalyzer");
 const { requireAdmin, requireAdminOrExtensionKey, requireApproved } = require("../middleware/auth");
 const { eventLimiter } = require("../middleware/rateLimit");
 const { str, required, intInRange } = require("../middleware/validate");
@@ -111,6 +111,23 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
   let totalDatesCount = str(req.body.totalDates, 20);
   let earliestLabel = str(req.body.earliest, 100);
 
+  const group = normalizeCategory(category) || "Other";
+  const receivedAt = Date.now();
+  const report = {
+    category, group, location, pageType, reason, currentAvailability, available,
+    earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot,
+    screenshotNote, detectedAt
+  };
+  // The regular WhatsApp, website and Telegram paths still use the AI review.
+  const expedited = !looksLoading && isFastOpening(report, receivedAt);
+  if (expedited) {
+    await queueOpening({
+      category, group, location: normalizeLocation(location, pageType), pageType,
+      earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot,
+      detectedAt: new Date(detectedAt)
+    }, receivedAt, "premium");
+  }
+
   // Sanitize earliestDate: clean any concatenated month dropdown texts e.g. "15 JanFebMar... 20162017..."
   if (earliestDate && /JanFeb|20162017/i.test(earliestDate)) {
     const dayMatch = earliestDate.match(/^(\d{1,2})/);
@@ -120,7 +137,7 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
 
   // Vision AI analysis on backend: extracts location, slots count, open dates count, and earliest date
   if (screenshot) {
-    const ai = await analyzeScreenshotWithVision(screenshot);
+    const ai = await vision.analyzeScreenshotWithVision(screenshot);
     if (ai) {
       if (ai.isError || /error/i.test(ai.summary || "")) {
         console.log(`[events] dropped error screenshot analyzed by Vision AI: ${category} @ ${location || "current"}`);
@@ -147,7 +164,6 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     earliestDate = `${day} Sep, ${new Date().getFullYear()}`;
   }
 
-  const group = normalizeCategory(category) || "Other";
   const when = detectedAt || new Date();
 
   function normalizeCanonicalLocation(loc, pt) {
@@ -197,13 +213,13 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     hasValidDateOpening &&
     !!effectiveSlotsCount && String(effectiveSlotsCount) !== "0" && String(effectiveSlotsCount) !== "N/A";
 
-  // Start both jobs before website and monitor updates. Never broadcast a manual test.
+  // The early premium job already owns this opening, even if vision refined its date.
   const queued = !isManualTest && available === true && hasValidDateOpening && Number(slotsCount) > 0
     ? queueOpening({
       category, group, location: canonicalLoc, pageType, earliestDate,
       slots: slotsCount, totalDates: String(totalDatesCount || ""),
       screenshot: screenshot || null, detectedAt: new Date(when)
-    }) : null;
+    }, receivedAt, expedited ? "regular" : undefined) : null;
 
   if (isConfirmedOpeningForWeb && group) {
     try {

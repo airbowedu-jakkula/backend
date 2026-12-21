@@ -134,6 +134,7 @@ app.get("/api/health", (req, res) => {
     ok: true,
     db: states[mongoose.connection.readyState] || "unknown",
     env: env.nodeEnv,
+    revision: process.env.RENDER_GIT_COMMIT?.slice(0, 8),
   });
 });
 

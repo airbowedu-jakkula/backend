@@ -19,6 +19,8 @@ const whatsappJobSchema = new mongoose.Schema(
     status: { type: String, enum: ["pending", "sending", "sent", "failed"], default: "pending", index: true },
     attempts: { type: Number, default: 0 },
     leaseUntil: { type: Date, default: null, index: true },
+    claimedAt: Date,
+    sendMs: Number,
     sentAt: { type: Date, default: null },
     lastError: { type: String, default: "" },
   },

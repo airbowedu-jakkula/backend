@@ -16,7 +16,16 @@ The three WHATSAPP_PREMIUM_* variables in .env.example override the verified IDs
 Keep them distinct from every regular destination. Only positive slot counts on
 real openings create jobs. Each tier has a separate one-minute deduplication key.
 Existing pending jobs keep their schedule. ALERT_DELAY_MINUTES controls Telegram
-independently. The worker normally polls every five seconds.
+independently. The server holds an idle request open for up to four seconds and wakes
+it when a premium job arrives on that server. The updated worker reconnects after
+500?1000 ms on idle and 250 ms after a job. Restart the AWS worker after pulling main.
+
+Automatic extension screenshots with matching location, date, positive counts
+and portal summary can reach premium before Gemini finishes. A later AI rejection
+cannot recall a sent alert. Ambiguous reports follow the vision review path.
+Check detectedAt, createdAt, claimedAt, sentAt and sendMs to locate bottlenecks.
+The last field requires the updated AWS publisher. sentAt is the backend receipt
+of a publisher acknowledgement, not an individual member read receipt.
 
 ## 1. System Architecture
 
@@ -31,7 +40,7 @@ independently. The worker normally polls every five seconds.
            ▼
 [MongoDB WhatsAppJob Queue] (Premium immediately, regular after 10 minutes)
            ▲
-           │ (GET /api/whatsapp-queue/next every 5s)
+           │ (GET /api/whatsapp-queue/next with long polling)
            │
 [WhatsApp Publisher Worker (node whatsappPublisher.js)]
            │
@@ -80,7 +89,7 @@ node whatsappPublisher.js
 npm run whatsapp
 ```
 - Connects to WhatsApp using the authenticated session (`.whatsapp-session`).
-- Polls `/api/whatsapp-queue/next` every 5 seconds.
+- Polls `/api/whatsapp-queue/next` with long polling.
 - Automatically sends alerts to the matching group when jobs mature (immediately for premium and after 10 minutes for regular groups).
 - Acknowledges successful delivery or retries if failed.
 
@@ -133,7 +142,7 @@ node whatsappPublisher.js
 npm run whatsapp
 ```
 - Connects to WhatsApp using the authenticated session (`.whatsapp-session`).
-- Polls `/api/whatsapp-queue/next` every 5 seconds.
+- Polls `/api/whatsapp-queue/next` with long polling.
 - Automatically sends alerts to the matching group when jobs mature (immediately for premium and after 10 minutes for regular groups).
 - Acknowledges successful delivery or retries if failed.
 

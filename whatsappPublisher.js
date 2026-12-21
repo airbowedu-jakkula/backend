@@ -29,7 +29,8 @@ require("dotenv").config({ path: path.resolve(__dirname, ".env") });
 // ---------------------------------------------------------------------------
 const BACKEND_URL = (process.env.BACKEND_URL || "http://localhost:5000").replace(/\/+$/, "");
 const PUBLISHER_TOKEN = process.env.WHATSAPP_PUBLISHER_TOKEN || "";
-const POLL_INTERVAL_MS = parseInt(process.env.WHATSAPP_POLL_INTERVAL_MS || "5000", 10);
+// The backend holds idle requests for up to four seconds and wakes on new jobs.
+const POLL_INTERVAL_MS = Math.max(500, Math.min(1000, Number(process.env.WHATSAPP_POLL_INTERVAL_MS) || 500));
 const HEADLESS = process.env.WHATSAPP_HEADLESS === "true";
 
 // Destination Announcement Group IDs
@@ -364,7 +365,7 @@ async function pollQueue() {
 
       // Brief delay after sending before checking next job
       isPolling = false;
-      scheduleNextPoll(2000);
+      scheduleNextPoll(250);
       return;
     }
   } catch (err) {
@@ -407,6 +408,7 @@ async function processJob(job) {
 
   try {
     console.log("📤 [Job #" + job.id + "] Sending WhatsApp alert to " + targetLabel + "...");
+    const sendStarted = Date.now();
     let sent = false;
     if (job.screenshot && typeof job.screenshot === "string" && job.screenshot.startsWith("data:")) {
       try {
@@ -416,7 +418,8 @@ async function processJob(job) {
           const mime = header.split(";")[0].replace(/^data:/, "") || "image/png";
           const b64 = job.screenshot.slice(commaIdx + 1);
           const media = new MessageMedia(mime, b64, "visa-slot-update.png");
-          await client.sendMessage(targetId, media, { caption: job.text });
+          const photo = await client.sendMessage(targetId, media, { caption: job.text, sendSeen: false, waitUntilMsgSent: true });
+          if (!photo) throw new Error("WhatsApp returned no photo message");
           sent = true;
           console.log("📸 [Job #" + job.id + "] Screenshot photo delivered with caption!");
         }
@@ -426,11 +429,12 @@ async function processJob(job) {
     }
 
     if (!sent) {
-      await client.sendMessage(targetId, job.text);
+      const message = await client.sendMessage(targetId, job.text, { sendSeen: false, waitUntilMsgSent: true });
+      if (!message) throw new Error("WhatsApp returned no message");
     }
 
     console.log("✔  [Job #" + job.id + "] Message delivered successfully to " + targetLabel + "!");
-    await reportAck(job.id);
+    await reportAck(job.id, Date.now() - sendStarted);
   } catch (sendErr) {
     console.error("❌ [Job #" + job.id + "] Send failed: " + sendErr.message);
     await reportFail(job.id, sendErr.message);
@@ -465,10 +469,10 @@ async function runTestAdminDispatch() {
   }
 }
 
-async function reportAck(jobId) {
+async function reportAck(jobId, sendMs) {
   try {
     const url = `${BACKEND_URL}/api/whatsapp-queue/${jobId}/ack`;
-    await axios.post(url, {}, {
+    await axios.post(url, { sendMs }, {
       headers: { Authorization: `Bearer ${PUBLISHER_TOKEN}` },
       timeout: 10000,
     });
