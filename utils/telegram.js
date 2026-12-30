@@ -1,6 +1,7 @@
 const axios = require("axios");
 const FormData = require("form-data");
 const env = require("../config/env");
+const { alertPhoto } = require("./alertPhoto");
 
 // Groups without their own channel (J1/J2, L1/L2, O1/O2, or anything unknown)
 // fall back to the default channel.
@@ -10,12 +11,11 @@ function chatIdFor(group) {
   return id;
 }
 
-async function sendTelegramPhoto(base64DataUrl, caption, group) {
+async function sendTelegramPhoto(source, caption, group) {
   if (!env.telegram.botToken) throw new Error("TELEGRAM_BOT_TOKEN not set");
   const chatId = chatIdFor(group);
 
-  const base64Data = base64DataUrl.replace(/^data:image\/\w+;base64,/, "");
-  const buffer = Buffer.from(base64Data, "base64");
+  const { buffer, filename, mime } = await alertPhoto(source);
 
   const url = `https://api.telegram.org/bot${env.telegram.botToken}/sendPhoto`;
 
@@ -25,7 +25,7 @@ async function sendTelegramPhoto(base64DataUrl, caption, group) {
       const form = new FormData();
       form.append("chat_id", chatId);
       form.append("caption", String(caption).slice(0, 1024));
-      form.append("photo", buffer, { filename: "update.png", contentType: "image/png" });
+      form.append("photo", buffer, { filename, contentType: mime });
 
       await axios.post(url, form, { headers: form.getHeaders(), timeout: 20000 });
       return;

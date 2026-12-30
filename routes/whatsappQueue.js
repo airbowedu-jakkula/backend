@@ -4,6 +4,7 @@ const gzip = require("node:util").promisify(require("node:zlib").gzip);
 const WhatsAppJob = require("../models/WhatsAppJob");
 const env = require("../config/env");
 
+const { alertPhoto } = require("../utils/alertPhoto");
 const wake = require("../utils/whatsappWake");
 const router = express.Router();
 
@@ -95,6 +96,18 @@ router.get("/next", requirePublisher, async (req, res) => {
       .join("\n");
   }
 
+  // Legacy publishers only attach data URLs. Keep the stored job URL-only.
+  let screenshot = job.screenshot || null;
+  if (screenshot?.startsWith("https://drive.google.com/thumbnail?")) {
+    try {
+      const { mime, buffer } = await alertPhoto(screenshot);
+      screenshot = "data:" + mime + ";base64," + buffer.toString("base64");
+    } catch (error) {
+      // Newer publishers can retry the Drive URL themselves.
+      console.warn("[WhatsApp queue] Drive image unavailable:", error.message);
+    }
+  }
+
   const payload = {
     ok: true,
     job: {
@@ -107,7 +120,7 @@ router.get("/next", requirePublisher, async (req, res) => {
       earliestDate: job.earliestDate || "",
       slots: job.slots || "",
       totalDates: job.totalDates || "",
-      screenshot: job.screenshot || null,
+      screenshot,
       recipient: job.recipient || "",
       text,
       attempts: job.attempts,
@@ -117,7 +130,7 @@ router.get("/next", requirePublisher, async (req, res) => {
   };
   // Recover the base64 transfer overhead without changing pixels or the QR code.
   res.set("Cache-Control", "no-store");
-  if (job.screenshot?.length > 16384 && req.acceptsEncodings("gzip")) {
+  if (screenshot?.length > 16384 && req.acceptsEncodings("gzip")) {
     const encoded = await gzip(JSON.stringify(payload), { level: 1 });
     res.vary("Accept-Encoding");
     return res.type("json").set("Content-Encoding", "gzip").send(encoded);
