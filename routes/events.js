@@ -10,6 +10,7 @@ const MonitorStatus = require("../models/MonitorStatus");
 const Update = require("../models/Update");
 const { normalizeCategory, CATEGORY_GROUPS } = require("../utils/categories");
 const { sendTelegramPhoto, sendTelegramMessage } = require("../utils/telegram");
+const { uploadScreenshotToDrive } = require("../utils/googleDrive");
 const vision = require("../utils/visionAnalyzer");
 const { requireAdmin, requireAdminOrExtensionKey, requireApproved } = require("../middleware/auth");
 const { eventLimiter } = require("../middleware/rateLimit");
@@ -136,6 +137,20 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
 
   const group = normalizeCategory(category) || "Other";
   const receivedAt = Date.now();
+  // Upload at most once to Google Drive so MongoDB stores only a short URL (never base64).
+  let driveUploadPromise = null;
+  const getStoredScreenshotUrl = () => {
+    if (!screenshot) return Promise.resolve(null);
+    if (!driveUploadPromise) {
+      const label = `${category}-${location || pageType || "slot"}`;
+      driveUploadPromise = uploadScreenshotToDrive(screenshot, label).catch((err) => {
+        console.error("[events] Google Drive upload failed:", err.message);
+        return null;
+      });
+    }
+    return driveUploadPromise;
+  };
+
   const report = {
     category, group, location, pageType, reason, currentAvailability, available,
     earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot,
@@ -144,9 +159,10 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
   // The regular WhatsApp, website and Telegram paths still use the AI review.
   const expedited = !looksLoading && isFastOpening(report, receivedAt);
   if (expedited) {
+    const fastDriveUrl = await getStoredScreenshotUrl();
     await queueOpening({
       category, group, location: normalizeLocation(location, pageType), pageType,
-      earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot,
+      earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot: fastDriveUrl,
       detectedAt: new Date(detectedAt)
     }, receivedAt, "premium");
   }
@@ -199,6 +215,8 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     `[events] ${reason}: ${category} @ ${canonicalLoc} by ${capturedBy} [${capturedByRole}] (page: ${pageType || "?"}, available: ${available}, date: ${earliestDate}, slots: ${slotsCount}, datesOpen: ${totalDatesCount})`
   );
 
+  const storedScreenshotUrl = await getStoredScreenshotUrl();
+
   const event = await Event.create({
     category,
     group,
@@ -216,7 +234,7 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     slots: slotsCount,
     totalDates: totalDatesCount,
     earliest: earliestLabel,
-    screenshotUrl: screenshot || null,
+    screenshotUrl: storedScreenshotUrl,
     screenshotNote: screenshotNote || "",
     detectedAt: when,
   });
@@ -241,7 +259,7 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     ? queueOpening({
       category, group, location: canonicalLoc, pageType, earliestDate,
       slots: slotsCount, totalDates: String(totalDatesCount || ""),
-      screenshot: screenshot || null, detectedAt: new Date(when)
+      screenshot: storedScreenshotUrl, detectedAt: new Date(when)
     }, receivedAt, expedited ? "regular" : undefined) : null;
 
   if (isConfirmedOpeningForWeb && group) {
@@ -255,7 +273,7 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
         count: effectiveSlotsCount,
         totalDates: totalDatesCount || "1",
         note: `Verified ${isVAC ? "OFC/VAC" : "Consulate"} slot detection for ${group} @ ${canonicalLoc}`,
-        screenshotUrl: screenshot || null,
+        screenshotUrl: storedScreenshotUrl,
         source: "extension",
         capturedAt: when,
       });
@@ -593,7 +611,12 @@ router.get("/:id/screenshot", async (req, res) => {
   } catch {
     return res.status(400).end();
   }
-  const m = doc && /^data:(image\/[\w+.-]+);base64,(.+)$/s.exec(doc.screenshotUrl || "");
+  if (!doc || !doc.screenshotUrl) return res.status(404).end();
+  if (/^https?:\/\//i.test(doc.screenshotUrl)) {
+    res.set("Cache-Control", "private, max-age=86400");
+    return res.redirect(302, doc.screenshotUrl);
+  }
+  const m = /^data:(image\/[\w+.-]+);base64,(.+)$/s.exec(doc.screenshotUrl);
   if (!m) return res.status(404).end();
   res.set("Content-Type", m[1]);
   res.set("Cache-Control", "private, max-age=86400");

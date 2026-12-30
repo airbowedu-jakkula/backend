@@ -410,14 +410,28 @@ async function processJob(job) {
     console.log("📤 [Job #" + job.id + "] Sending WhatsApp alert to " + targetLabel + "...");
     const sendStarted = Date.now();
     let sent = false;
-    if (job.screenshot && typeof job.screenshot === "string" && job.screenshot.startsWith("data:")) {
+    if (job.screenshot && typeof job.screenshot === "string") {
       try {
-        const commaIdx = job.screenshot.indexOf(",");
-        if (commaIdx !== -1) {
-          const header = job.screenshot.slice(0, commaIdx);
-          const mime = header.split(";")[0].replace(/^data:/, "") || "image/png";
-          const b64 = job.screenshot.slice(commaIdx + 1);
-          const media = new MessageMedia(mime, b64, "visa-slot-update.png");
+        let media = null;
+        if (job.screenshot.startsWith("data:")) {
+          const commaIdx = job.screenshot.indexOf(",");
+          if (commaIdx !== -1) {
+            const header = job.screenshot.slice(0, commaIdx);
+            const mime = header.split(";")[0].replace(/^data:/, "") || "image/png";
+            const b64 = job.screenshot.slice(commaIdx + 1);
+            media = new MessageMedia(mime, b64, "visa-slot-update.png");
+          }
+        } else if (/^https?:\/\//i.test(job.screenshot)) {
+          const imgResp = await axios.get(job.screenshot, {
+            responseType: "arraybuffer",
+            timeout: 15000,
+          });
+          const mime = imgResp.headers["content-type"] || "image/png";
+          const b64 = Buffer.from(imgResp.data).toString("base64");
+          const ext = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : mime.includes("webp") ? "webp" : "png";
+          media = new MessageMedia(mime, b64, `visa-slot-update.${ext}`);
+        }
+        if (media) {
           const photo = await client.sendMessage(targetId, media, { caption: job.text, sendSeen: false, waitUntilMsgSent: true });
           if (!photo) throw new Error("WhatsApp returned no photo message");
           sent = true;

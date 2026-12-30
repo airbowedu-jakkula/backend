@@ -3,6 +3,7 @@ const router = express.Router();
 const Update = require("../models/Update");
 const Event = require("../models/Event");
 const { sendTelegramPhoto } = require("../utils/telegram");
+const { uploadScreenshotToDrive } = require("../utils/googleDrive");
 const { normalizeCategory, CATEGORY_GROUPS } = require("../utils/categories");
 const { requireAdmin, requireAdminOrExtensionKey } = require("../middleware/auth");
 const { str, intInRange } = require("../middleware/validate");
@@ -67,7 +68,14 @@ router.get("/:id/screenshot", async (req, res) => {
   } catch {
     return res.status(400).end();
   }
-  if (!doc || !doc.screenshotUrl || !doc.screenshotUrl.startsWith("data:")) {
+  if (!doc || !doc.screenshotUrl) {
+    return res.status(404).end();
+  }
+  if (/^https?:\/\//i.test(doc.screenshotUrl)) {
+    res.set("Cache-Control", "public, max-age=31536000, immutable");
+    return res.redirect(302, doc.screenshotUrl);
+  }
+  if (!doc.screenshotUrl.startsWith("data:")) {
     return res.status(404).end();
   }
   const commaIdx = doc.screenshotUrl.indexOf(",");
@@ -232,13 +240,22 @@ router.post("/", requireAdminOrExtensionKey, async (req, res) => {
   const note = str(req.body.note, 1000);
   const { screenshot, capturedAt } = req.body;
 
+  let storedScreenshotUrl = null;
+  if (screenshot) {
+    try {
+      storedScreenshotUrl = await uploadScreenshotToDrive(screenshot, `${group}-${location || "update"}`);
+    } catch (e) {
+      console.error("[updates] Google Drive upload failed:", e.message);
+    }
+  }
+
   const update = await Update.create({
     category: group,
     location,
     date,
     count,
     note,
-    screenshotUrl: screenshot || null,
+    screenshotUrl: storedScreenshotUrl,
     source: req.viaExtension ? "extension" : "dashboard",
     capturedAt: capturedAt || new Date(),
   });

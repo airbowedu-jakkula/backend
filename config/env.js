@@ -51,6 +51,18 @@ const env = {
     },
   },
   geminiApiKey: optional("GEMINI_API_KEY"),
+
+  googleDrive: {
+    folderId: optional("GOOGLE_DRIVE_FOLDER_ID"),
+    // Option A: Personal Gmail Drive (OAuth2 refresh token)
+    clientId: optional("GOOGLE_DRIVE_CLIENT_ID") || optional("GOOGLE_CLIENT_ID"),
+    clientSecret: optional("GOOGLE_DRIVE_CLIENT_SECRET") || optional("GOOGLE_CLIENT_SECRET"),
+    refreshToken: optional("GOOGLE_DRIVE_REFRESH_TOKEN") || optional("GOOGLE_REFRESH_TOKEN"),
+    // Option B: Google Workspace Shared Drive (Service Account JSON string)
+    serviceAccountJson: optional("GOOGLE_SERVICE_ACCOUNT_JSON"),
+    // Make uploaded files viewable by anyone with the link (required for direct <img> URLs)
+    publicRead: optional("GOOGLE_DRIVE_PUBLIC", "true").toLowerCase() !== "false",
+  },
 };
 
 env.isProd = env.nodeEnv === "production";
