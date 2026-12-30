@@ -245,7 +245,8 @@ router.post("/", requireAdminOrExtensionKey, async (req, res) => {
     try {
       storedScreenshotUrl = await uploadScreenshotToDrive(screenshot, `${group}-${location || "update"}`);
     } catch (e) {
-      console.error("[updates] Google Drive upload failed:", e.message);
+      const detail = e.response?.data ? JSON.stringify(e.response.data) : e.message;
+      console.error("[updates] Google Drive upload failed:", detail);
     }
   }
 

@@ -144,7 +144,8 @@ router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
     if (!driveUploadPromise) {
       const label = `${category}-${location || pageType || "slot"}`;
       driveUploadPromise = uploadScreenshotToDrive(screenshot, label).catch((err) => {
-        console.error("[events] Google Drive upload failed:", err.message);
+        const detail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
+        console.error("[events] Google Drive upload failed:", detail);
         return null;
       });
     }
