@@ -29,7 +29,8 @@ require("dotenv").config({ path: path.resolve(__dirname, ".env") });
 // ---------------------------------------------------------------------------
 const BACKEND_URL = (process.env.BACKEND_URL || "http://localhost:5000").replace(/\/+$/, "");
 const PUBLISHER_TOKEN = process.env.WHATSAPP_PUBLISHER_TOKEN || "";
-const POLL_INTERVAL_MS = parseInt(process.env.WHATSAPP_POLL_INTERVAL_MS || "5000", 10);
+// The backend holds idle requests for up to four seconds and wakes on new jobs.
+const POLL_INTERVAL_MS = Math.max(500, Math.min(1000, Number(process.env.WHATSAPP_POLL_INTERVAL_MS) || 500));
 const HEADLESS = process.env.WHATSAPP_HEADLESS === "true";
 
 // Destination Announcement Group IDs
@@ -126,9 +127,17 @@ client.on("authenticated", () => {
   console.log("🔐 [WhatsApp] Session authenticated successfully.");
 });
 
-client.on("authenticated", () => {
-  console.log("WhatsApp authenticated.");
-});
+if (isScanMode) {
+  // A page reload during startup can trigger a second injection before the
+  // initial authentication listeners finish registering. Scan the synced
+  // chat collection directly when using an existing authenticated session.
+  if (HEADLESS || fs.existsSync(path.join(sessionPath, "session-airbow-visa-publisher", "Default", "IndexedDB"))) {
+    let scan;
+    client.inject = () => (scan ||= runChatScan());
+  } else {
+    client.once("authenticated", runChatScan);
+  }
+}
 
 client.on("auth_failure", (message) => {
   console.error("❌ [WhatsApp] Authentication failed:", message);
@@ -158,17 +167,13 @@ client.on("disconnected", async (reason) => {
 });
 
 client.on("ready", async () => {
+  if (isScanMode) return;
   isReady = true;
   console.log("🟢 [WhatsApp] Connected & Ready!\n");
 
   // Validate configured destination groups
   await verifyDestinations();
 
-  if (isScanMode) {
-    await runChatScan();
-    await shutdown("Scan Complete");
-    return;
-  }
 
   if (isTestMode) {
     await runTestDispatches(testGroupArg);
@@ -275,32 +280,37 @@ async function runTestDispatches(targetGroup) {
 // CHAT SCANNER (Preserves original scan functionality)
 // ---------------------------------------------------------------------------
 async function runChatScan() {
-  console.log("🔍 Scanning joined chats for visa groups...\n");
+  // Read only group metadata after authentication. Full chat serialization
+  // and the publisher's message listeners are unnecessary for discovery.
   try {
-    const chats = await client.getChats();
-    const results = chats
-      .filter((chat) => chat.isGroup)
-      .map((chat) => ({
-        name: chat.name,
-        id: chat.id._serialized,
-        isAnnouncement: chat.isReadOnly || false,
-        lastMessage: chat.lastMessage?.body ? chat.lastMessage.body.slice(0, 100) : "(unavailable)",
-        timestamp: chat.lastMessage?.timestamp || null,
+    const page = client.pupPage;
+    await page.waitForFunction(() => {
+      try {
+        return window.require("WAWebCollections").Chat.getModelsArray()
+          .some(c => (c.id?._serialized || c.id?.$1 || "").endsWith("@g.us"));
+      } catch { return false; }
+    }, { timeout: 45000, polling: 500 });
+    const results = await page.evaluate(() => window.require("WAWebCollections").Chat.getModelsArray()
+      .map(c => ({
+        name: String(c.name || c.formattedTitle || c.groupMetadata?.subject || ""),
+        id: c.id?._serialized || c.id?.$1 || "",
+        isAnnouncement: Boolean(c.groupMetadata?.announce),
+        isParentGroup: c.groupMetadata?.isParentGroup,
+        isDefaultSubgroup: c.groupMetadata?.isDefaultSubgroup
       }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-
+      .filter(c => typeof c.id === "string" && c.id.endsWith("@g.us"))
+      .sort((a,b) => a.name.localeCompare(b.name)));
+    if (!results.length) throw new Error("No groups loaded");
     const outputPath = path.join(__dirname, "whatsapp-destination-scan.json");
     fs.writeFileSync(outputPath, JSON.stringify(results, null, 2), "utf8");
-
-    console.log(`✔ Found ${results.length} group chats. Saved to: ${outputPath}`);
-    console.log("\nVisa Related Groups Found:");
-    results
-      .filter((r) => /visa|slot|f1|f2|b1|b2|h1|h4|live|update/i.test(r.name))
-      .forEach((r) => {
-        console.log(`   • ${r.name.padEnd(45)} ID: ${r.id}`);
-      });
+    console.log("Groups saved:", results.length);
+    for (const group of results) {
+      if (/premium|instant|vip|visa|slot|f1|b1|h1|update/i.test(group.name)) console.log(group.name, group.id);
+    }
+    await shutdown("Scan Complete");
   } catch (err) {
-    console.error("Chat scan failed:", err.message);
+    console.error("Group scan failed:", err.message);
+    await shutdown("Scan failed", 1);
   }
 }
 
@@ -355,7 +365,7 @@ async function pollQueue() {
 
       // Brief delay after sending before checking next job
       isPolling = false;
-      scheduleNextPoll(2000);
+      scheduleNextPoll(250);
       return;
     }
   } catch (err) {
@@ -398,6 +408,7 @@ async function processJob(job) {
 
   try {
     console.log("📤 [Job #" + job.id + "] Sending WhatsApp alert to " + targetLabel + "...");
+    const sendStarted = Date.now();
     let sent = false;
     if (job.screenshot && typeof job.screenshot === "string" && job.screenshot.startsWith("data:")) {
       try {
@@ -407,7 +418,8 @@ async function processJob(job) {
           const mime = header.split(";")[0].replace(/^data:/, "") || "image/png";
           const b64 = job.screenshot.slice(commaIdx + 1);
           const media = new MessageMedia(mime, b64, "visa-slot-update.png");
-          await client.sendMessage(targetId, media, { caption: job.text });
+          const photo = await client.sendMessage(targetId, media, { caption: job.text, sendSeen: false, waitUntilMsgSent: true });
+          if (!photo) throw new Error("WhatsApp returned no photo message");
           sent = true;
           console.log("📸 [Job #" + job.id + "] Screenshot photo delivered with caption!");
         }
@@ -417,11 +429,12 @@ async function processJob(job) {
     }
 
     if (!sent) {
-      await client.sendMessage(targetId, job.text);
+      const message = await client.sendMessage(targetId, job.text, { sendSeen: false, waitUntilMsgSent: true });
+      if (!message) throw new Error("WhatsApp returned no message");
     }
 
     console.log("✔  [Job #" + job.id + "] Message delivered successfully to " + targetLabel + "!");
-    await reportAck(job.id);
+    await reportAck(job.id, Date.now() - sendStarted);
   } catch (sendErr) {
     console.error("❌ [Job #" + job.id + "] Send failed: " + sendErr.message);
     await reportFail(job.id, sendErr.message);
@@ -456,10 +469,10 @@ async function runTestAdminDispatch() {
   }
 }
 
-async function reportAck(jobId) {
+async function reportAck(jobId, sendMs) {
   try {
     const url = `${BACKEND_URL}/api/whatsapp-queue/${jobId}/ack`;
-    await axios.post(url, {}, {
+    await axios.post(url, { sendMs }, {
       headers: { Authorization: `Bearer ${PUBLISHER_TOKEN}` },
       timeout: 10000,
     });
@@ -489,14 +502,14 @@ async function reportFail(jobId, errorMsg) {
 // ---------------------------------------------------------------------------
 // GRACEFUL SHUTDOWN
 // ---------------------------------------------------------------------------
-async function shutdown(reason = "Shutdown") {
+async function shutdown(reason = "Shutdown", code = 0) {
   console.log(`\n🛑 [WhatsApp Publisher] ${reason}...`);
   if (pollerTimer) clearTimeout(pollerTimer);
   try {
     await client.destroy();
     console.log("   Client destroyed.");
   } catch {}
-  process.exit(0);
+  process.exit(code);
 }
 
 process.on("SIGINT", () => shutdown("Interrupted (Ctrl+C)"));

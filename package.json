@@ -6,6 +6,7 @@
     "node": ">=18.11"
   },
   "scripts": {
+    "crm": "node scripts/crmRelay.js",
     "start": "node server.js",
     "dev": "node --watch server.js",
     "whatsapp": "node whatsappPublisher.js",

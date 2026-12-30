@@ -3,14 +3,15 @@ const jwt = require("jsonwebtoken");
 const router = express.Router();
 const env = require("../config/env");
 const Event = require("../models/Event");
-const WhatsAppJob = require("../models/WhatsAppJob");
+const PostClick = require("../models/PostClick");
+const { queueOpening, isFastOpening } = require("../utils/whatsappOpening");
 const User = require("../models/User");
 const MonitorStatus = require("../models/MonitorStatus");
 const Update = require("../models/Update");
 const { normalizeCategory, CATEGORY_GROUPS } = require("../utils/categories");
 const { sendTelegramPhoto, sendTelegramMessage } = require("../utils/telegram");
-const { analyzeScreenshotWithVision } = require("../utils/visionAnalyzer");
-const { requireAdmin, requireAdminOrExtensionKey } = require("../middleware/auth");
+const vision = require("../utils/visionAnalyzer");
+const { requireAdmin, requireAdminOrExtensionKey, requireApproved } = require("../middleware/auth");
 const { eventLimiter } = require("../middleware/rateLimit");
 const { str, required, intInRange } = require("../middleware/validate");
 
@@ -60,15 +61,46 @@ async function upsertStatus(category, location, group, patch) {
 // ---------------------------------------------------------------------------
 // EXTENSION: a meaningful change was detected.
 // ---------------------------------------------------------------------------
-router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
+function authorizeAlert(req, res, next) {
+  const reason = str(req.body?.reason, 40);
+  return reason === "manual-test" || reason === "test"
+    ? requireApproved(req, res, next)
+    : requireAdminOrExtensionKey(req, res, next);
+}
+
+router.post(["/post-clicks","/post-dates"], eventLimiter, requireAdminOrExtensionKey, async (req, res, next) => {
+  const sightings = req.path.toLowerCase().replace(/\/$/,"") === "/post-dates";
+  const clicks = req.body?.clicks;
+  if (!Array.isArray(clicks) || !clicks.length || clicks.length > 100 ||
+      !clicks.every(c => PostClick.validClick(c) && (!sightings ||
+        (Array.isArray(c.dates) && c.dates.length && c.dates.length <= 5000 &&
+         c.dates.every(d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+           Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10) === d))))) {
+    return res.status(400).json({ error: "Invalid post clicks" });
+  }
+  try {
+    const Model = sightings ? PostClick.Sighting : PostClick;
+    await Model.bulkWrite(clicks.map(c => ({ updateOne: {
+      filter: { _id: c.id },
+      update: { $setOnInsert: { at: new Date(c.at), location: c.location,
+        ...(sightings ? { dates: [...new Set(c.dates)] } : {}) } },
+      upsert: true
+    }})));
+    res.json({ received: clicks.length });
+  } catch (err) { next(err); }
+});
+
+router.post("/", eventLimiter, authorizeAlert, async (req, res) => {
   const category = str(req.body.category, 20);
   let location = str(req.body.location, 120);
   const pageType = str(req.body.pageType, 20);
   const previousLocation = str(req.body.previousLocation, 120);
-  const capturedBy = str(req.body.capturedBy, 80) || "Partner";
-  const capturedByEmail = str(req.body.capturedByEmail, 120) || "";
-  const capturedByRole = str(req.body.capturedByRole, 20) || (req.user && req.user.role) || "partner";
   const reason = str(req.body.reason, 40) || "availability-changed";
+  if (reason === "still-available") return res.json({ ok: true, ignored: "idle-repeat" });
+  const isManualTest = reason === "manual-test" || reason === "test";
+  const capturedBy = str(isManualTest ? req.user.name : req.body.capturedBy, 80) || "Partner";
+  const capturedByEmail = str(isManualTest ? req.user.email : req.body.capturedByEmail, 120) || "";
+  const capturedByRole = isManualTest ? req.user.role : (str(req.body.capturedByRole, 20) || req.user?.role || "partner");
   // Defence in depth: strip an obvious "group members <names>" run and cap short.
   const clean = (v) =>
     str(String(v || "").replace(/group members?\b[\s\S]*?(?=(calendar|no |appointment|earliest|$))/i, ""), 200);
@@ -102,6 +134,23 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
   let totalDatesCount = str(req.body.totalDates, 20);
   let earliestLabel = str(req.body.earliest, 100);
 
+  const group = normalizeCategory(category) || "Other";
+  const receivedAt = Date.now();
+  const report = {
+    category, group, location, pageType, reason, currentAvailability, available,
+    earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot,
+    screenshotNote, detectedAt
+  };
+  // The regular WhatsApp, website and Telegram paths still use the AI review.
+  const expedited = !looksLoading && isFastOpening(report, receivedAt);
+  if (expedited) {
+    await queueOpening({
+      category, group, location: normalizeLocation(location, pageType), pageType,
+      earliestDate, slots: slotsCount, totalDates: totalDatesCount, screenshot,
+      detectedAt: new Date(detectedAt)
+    }, receivedAt, "premium");
+  }
+
   // Sanitize earliestDate: clean any concatenated month dropdown texts e.g. "15 JanFebMar... 20162017..."
   if (earliestDate && /JanFeb|20162017/i.test(earliestDate)) {
     const dayMatch = earliestDate.match(/^(\d{1,2})/);
@@ -111,7 +160,7 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
 
   // Vision AI analysis on backend: extracts location, slots count, open dates count, and earliest date
   if (screenshot) {
-    const ai = await analyzeScreenshotWithVision(screenshot);
+    const ai = await vision.analyzeScreenshotWithVision(screenshot);
     if (ai) {
       if (ai.isError || /error/i.test(ai.summary || "")) {
         console.log(`[events] dropped error screenshot analyzed by Vision AI: ${category} @ ${location || "current"}`);
@@ -138,7 +187,6 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     earliestDate = `${day} Sep, ${new Date().getFullYear()}`;
   }
 
-  const group = normalizeCategory(category) || "Other";
   const when = detectedAt || new Date();
 
   function normalizeCanonicalLocation(loc, pt) {
@@ -169,7 +217,7 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     totalDates: totalDatesCount,
     earliest: earliestLabel,
     screenshotUrl: screenshot || null,
-    screenshotNote: screenshot ? "" : screenshotNote,
+    screenshotNote: screenshotNote || "",
     detectedAt: when,
   });
 
@@ -187,6 +235,14 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     available === true &&
     hasValidDateOpening &&
     !!effectiveSlotsCount && String(effectiveSlotsCount) !== "0" && String(effectiveSlotsCount) !== "N/A";
+
+  // The early premium job already owns this opening, even if vision refined its date.
+  const queued = !isManualTest && available === true && hasValidDateOpening && Number(slotsCount) > 0
+    ? queueOpening({
+      category, group, location: canonicalLoc, pageType, earliestDate,
+      slots: slotsCount, totalDates: String(totalDatesCount || ""),
+      screenshot: screenshot || null, detectedAt: new Date(when)
+    }, receivedAt, expedited ? "regular" : undefined) : null;
 
   if (isConfirmedOpeningForWeb && group) {
     try {
@@ -220,7 +276,9 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     lastChangeAt: event.detectedAt,
   });
 
-  const delayMins = Number.isFinite(env.alertDelayMinutes) && env.alertDelayMinutes >= 0 ? env.alertDelayMinutes : 10;
+  const delayMins = isManualTest
+    ? 0
+    : (Number.isFinite(env.alertDelayMinutes) && env.alertDelayMinutes >= 0 ? env.alertDelayMinutes : 10);
   const delayMs = delayMins * 60 * 1000;
 
   const alertPayload = {
@@ -261,48 +319,7 @@ router.post("/", eventLimiter, requireAdminOrExtensionKey, async (req, res) => {
     );
   }
 
-  // Queue only verified positive openings for the three client-facing categories.
-  // Telegram remains independent and keeps its existing behavior.
-  const hasValidDate =
-    !!earliestDate &&
-    !["No Dates Available", "Checked (No Slots)", "N/A", "No appointments available", "Waiting for network dates"].includes(String(earliestDate).trim());
-
-  let effectiveSlots = slotsCount;
-  if (available === true && hasValidDate && (!effectiveSlots || effectiveSlots === "0" || effectiveSlots === "N/A")) {
-    effectiveSlots = "1";
-  }
-
-  const isConfirmedOpening =
-    available === true &&
-    hasValidDate &&
-    !!effectiveSlots && String(effectiveSlots) !== "0" && String(effectiveSlots) !== "N/A";
-
-  const whatsappGroup = ["B1/B2", "F1/F2", "H1B/H4"].includes(group) ? group : null;
-  if (isConfirmedOpening && whatsappGroup) {
-    // 1-minute cooling period: allows real-time updates every minute while eliminating multi-employee microbursts
-    const dedupeBucket = Math.floor(Date.now() / (1 * 60 * 1000));
-    const dedupeKey = require("crypto").createHash("sha256").update([
-      whatsappGroup, canonicalLoc, pageType || "", String(earliestDate), dedupeBucket
-    ].join("|")).digest("hex");
-    try {
-      await WhatsAppJob.updateOne(
-        { dedupeKey },
-        { $setOnInsert: {
-          dedupeKey, category, group: whatsappGroup, location: canonicalLoc, pageType,
-          earliestDate: String(earliestDate), slots: String(effectiveSlots),
-          totalDates: String(totalDatesCount || ""), screenshot: screenshot || null,
-          detectedAt: new Date(when), scheduledAt: new Date(Date.now() + delayMs),
-          status: "pending", attempts: 0
-        } },
-        { upsert: true }
-      );
-      console.log(`[events] WhatsApp queue prepared for ${whatsappGroup} @ ${canonicalLoc}; delay ${delayMins}m`);
-    } catch (queueErr) {
-      // Duplicate-key races are expected if several employee computers detect the same slot.
-      if (queueErr.code !== 11000) console.error("[events] WhatsApp queue error:", queueErr.message);
-    }
-  }
-
+  await queued;
   res.status(201).json({ ok: true, id: event._id, delayedMinutes: delayMins });
 });
 
@@ -342,8 +359,20 @@ async function publishAlert({
       slots !== "0" &&
       slots !== 0;
 
+    const isManualTest = reason === "manual-test" || reason === "test";
     let caption;
-    if (isAvailable) {
+    if (isManualTest) {
+      caption =
+        `🧪 SYSTEM TEST ALERT — ${category}\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `✅ Telegram Channel Connection Verified\n` +
+        `📍 Center:              ${locStr}\n` +
+        `🕒 Sent At:             ${timeStr}\n` +
+        `⚠️ Automated System Test Dispatch\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `🌐 Track Live: usvisaslotsupdate.com\n` +
+        `📞 For slot bookings contact: 8143852523`;
+    } else if (isAvailable) {
       const dateDisplay = earliestDate || earliestStr || currentAvailability || "Available";
       const slotsDisplay = slots && slots !== "0" && slots !== "N/A" ? `${slots} Slots Available` : "Available";
       const totalDisplay = totalDates && totalDates !== "0" ? `${totalDates} Dates Open` : "Open";

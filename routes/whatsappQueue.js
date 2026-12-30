@@ -1,8 +1,10 @@
 const express = require("express");
 const crypto = require("crypto");
+const gzip = require("node:util").promisify(require("node:zlib").gzip);
 const WhatsAppJob = require("../models/WhatsAppJob");
 const env = require("../config/env");
 
+const wake = require("../utils/whatsappWake");
 const router = express.Router();
 
 function safeTokenMatch(provided, expected) {
@@ -25,10 +27,10 @@ function requirePublisher(req, res, next) {
 }
 
 // Publisher claims one due job. A lease allows recovery if the publisher crashes.
-router.get("/next", requirePublisher, async (req, res) => {
+async function claimDueJob() {
   const now = new Date();
   const leaseUntil = new Date(now.getTime() + 2 * 60 * 1000);
-  const job = await WhatsAppJob.findOneAndUpdate(
+  return WhatsAppJob.findOneAndUpdate(
     {
       scheduledAt: { $lte: now },
       attempts: { $lt: 5 },
@@ -38,11 +40,22 @@ router.get("/next", requirePublisher, async (req, res) => {
       ],
     },
     {
-      $set: { status: "sending", leaseUntil, lastError: "" },
+      $set: { status: "sending", claimedAt: now, leaseUntil, lastError: "" },
       $inc: { attempts: 1 },
     },
-    { sort: { scheduledAt: 1, createdAt: 1 }, new: true }
+    // Legacy/admin jobs have no tier. Premium sorts ahead of regular.
+    { sort: { tier: 1, scheduledAt: 1, createdAt: 1 }, new: true }
   ).lean();
+}
+
+router.get("/next", requirePublisher, async (req, res) => {
+  const observed = wake.revision();
+  let job = await claimDueJob();
+  // Leave time for both database calls inside the existing 10s HTTP timeout.
+  if (!job && await wake.waitForOpening(res, observed, 4000)) {
+    job = await claimDueJob();
+  }
+  if (res.destroyed) return;
 
   if (!job) return res.status(204).end();
 
@@ -55,7 +68,7 @@ router.get("/next", requirePublisher, async (req, res) => {
         : "Slots Available";
     const totalDisplay = job.totalDates && job.totalDates !== "0" ? `${job.totalDates} Dates Open` : null;
     const timeStr = new Date(job.detectedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST";
-    const delayMins = env.alertDelayMinutes !== undefined ? env.alertDelayMinutes : 10;
+    const delayMins = job.tier === "premium" ? 0 : job.tier === "regular" ? 10 : (env.alertDelayMinutes ?? 10);
     const delayLine =
       delayMins > 0
         ? `*⏳ Feed Delay:*          ${delayMins} Minutes`
@@ -82,12 +95,14 @@ router.get("/next", requirePublisher, async (req, res) => {
       .join("\n");
   }
 
-  res.json({
+  const payload = {
     ok: true,
     job: {
       id: String(job._id),
+      tier: job.tier,
       category: job.category,
-      group: job.group,
+      // A publisher without recipient support must never fall back to a regular group.
+      group: job.tier === "premium" ? "premium:" + job.group : job.group,
       location: job.location,
       earliestDate: job.earliestDate || "",
       slots: job.slots || "",
@@ -97,8 +112,17 @@ router.get("/next", requirePublisher, async (req, res) => {
       text,
       attempts: job.attempts,
       leaseUntil: job.leaseUntil,
+      claimedAt: job.claimedAt,
     },
-  });
+  };
+  // Recover the base64 transfer overhead without changing pixels or the QR code.
+  res.set("Cache-Control", "no-store");
+  if (job.screenshot?.length > 16384 && req.acceptsEncodings("gzip")) {
+    const encoded = await gzip(JSON.stringify(payload), { level: 1 });
+    res.vary("Accept-Encoding");
+    return res.type("json").set("Content-Encoding", "gzip").send(encoded);
+  }
+  res.json(payload);
 });
 
 // Queue status & monitoring stats
@@ -111,7 +135,7 @@ router.get("/status", requirePublisher, async (req, res) => {
   ]);
   const nextJob = await WhatsAppJob.findOne({ status: "pending" })
     .sort({ scheduledAt: 1 })
-    .select("scheduledAt group location category earliestDate")
+    .select("scheduledAt tier group location category earliestDate")
     .lean();
   res.json({
     ok: true,
@@ -154,7 +178,8 @@ router.post("/test-job", requirePublisher, async (req, res) => {
 router.post("/:id/ack", requirePublisher, async (req, res) => {
   const job = await WhatsAppJob.findOneAndUpdate(
     { _id: req.params.id, status: "sending" },
-    { $set: { status: "sent", sentAt: new Date(), leaseUntil: null, lastError: "" } },
+    { $set: { status: "sent", sentAt: new Date(), leaseUntil: null, lastError: "",
+      ...(Number.isSafeInteger(req.body?.sendMs) && req.body.sendMs >= 0 ? { sendMs: req.body.sendMs } : {}) } },
     { new: true }
   ).select("_id status sentAt").lean();
   if (!job) return res.status(404).json({ ok: false, error: "Job not found or not leased" });

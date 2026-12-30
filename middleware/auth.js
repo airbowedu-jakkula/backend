@@ -33,7 +33,7 @@ async function requireApproved(req, res, next) {
     if (user.role !== "admin" && user.status !== "approved") {
       return res.status(403).json({ error: "Account not approved" });
     }
-    req.user = { id: String(user._id), role: user.role, status: user.status, name: user.name };
+    req.user = { id: String(user._id), role: user.role, status: user.status, name: user.name, email: user.email };
     next();
   } catch {
     return res.status(401).json({ error: "Session expired, sign in again" });

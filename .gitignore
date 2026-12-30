@@ -6,3 +6,5 @@ node_modules
 *.zip
 whatsapp-destination-scan.json
 
+
+.crm-cursor*

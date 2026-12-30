@@ -39,6 +39,11 @@ const env = {
     // Set in backend/.env or Render environment variables; never put in the extension.
     publisherToken: optional("WHATSAPP_PUBLISHER_TOKEN"),
     backendUrl: optional("BACKEND_URL", "http://localhost:5000"),
+    premiumGroups: {
+      "B1/B2": optional("WHATSAPP_PREMIUM_B1B2", "120363430972527663@g.us"),
+      "F1/F2": optional("WHATSAPP_PREMIUM_F1F2", "120363432736858098@g.us"),
+      "H1B/H4": optional("WHATSAPP_PREMIUM_H1BH4", "120363416705505867@g.us"),
+    },
     groups: {
       "B1/B2": optional("WHATSAPP_GROUP_B1B2", "120363409650684618@g.us"),
       "F1/F2": optional("WHATSAPP_GROUP_F1F2", "120363433828045224@g.us"),
